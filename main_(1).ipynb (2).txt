@@ -1,0 +1,617 @@
+{
+  "cells": [
+    {
+      "cell_type": "markdown",
+      "id": "93b39f1c",
+      "metadata": {
+        "id": "93b39f1c"
+      },
+      "source": [
+        "# Görüntü İşleme Ara Sınav Projesi – Hücre Segmentasyonu ve Sayımı\n",
+        "Veri seti: Cell Tracking Challenge – Fluo-N2DH-GOWT1 (eğitim arşivi).\n"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "14658f05",
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "14658f05",
+        "outputId": "61f21c02-a95c-4b40-afec-553f22c7a45d"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "SEED = 14046\n"
+          ]
+        }
+      ],
+      "source": [
+        "import os, time, json\n",
+        "import numpy as np, pandas as pd, cv2\n",
+        "import matplotlib.pyplot as plt\n",
+        "from skimage.measure import label\n",
+        "from skimage.feature import peak_local_max\n",
+        "from skimage.segmentation import watershed, find_boundaries\n",
+        "\n",
+        "STUDENT_NO = \"254312020\"\n",
+        "SEED = int(STUDENT_NO[-5:]) + 2026\n",
+        "DATA_ROOT = \"Fluo-N2DH-GOWT1\"\n",
+        "URL = \"https://data.celltrackingchallenge.net/training-datasets/Fluo-N2DH-GOWT1.zip\"\n",
+        "os.makedirs(\"figures\", exist_ok=True)\n",
+        "print(\"SEED =\", SEED)"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "**yorum**\n",
+        "\n",
+        "\"254312020\"[-5:] = \"12020\" ve 12020 + 2026 = 14046."
+      ],
+      "metadata": {
+        "id": "1J_4U6GXDRVZ"
+      },
+      "id": "1J_4U6GXDRVZ"
+    },
+    {
+      "cell_type": "code",
+      "source": [],
+      "metadata": {
+        "id": "RrkmJiOtx4cK"
+      },
+      "id": "RrkmJiOtx4cK",
+      "execution_count": null,
+      "outputs": []
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "2f1a041f",
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "collapsed": true,
+        "id": "2f1a041f",
+        "outputId": "91d53fa2-7b4c-4c5a-f5a7-9e2db1af54cf"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "{'01': 92, '02': 92} kare (görüntü + TRA anotasyonu mevcut)\n"
+          ]
+        }
+      ],
+      "source": [
+        "\n",
+        "if not os.path.isdir(DATA_ROOT):\n",
+        "    os.system(f\"wget -q {URL} -O data.zip && unzip -q data.zip\")\n",
+        "assert os.path.isdir(DATA_ROOT), \"Veri seti bulunamadı\"\n",
+        "\n",
+        "def list_frames(folder, prefix):\n",
+        "    return sorted(int(f[len(prefix):-4]) for f in os.listdir(folder)\n",
+        "                  if f.startswith(prefix) and f.endswith(\".tif\"))\n",
+        "AV = {s: sorted(set(list_frames(f\"{DATA_ROOT}/{s}\", \"t\")) &\n",
+        "                set(list_frames(f\"{DATA_ROOT}/{s}_GT/TRA\", \"man_track\")))\n",
+        "      for s in [\"01\", \"02\"]}\n",
+        "print({s: len(v) for s, v in AV.items()}, \"kare (görüntü + TRA anotasyonu mevcut)\")\n",
+        "\n",
+        "_cache = {}\n",
+        "def read_gray(seq, i):\n",
+        "    if (seq, i) not in _cache:\n",
+        "        im = cv2.imread(f\"{DATA_ROOT}/{seq}/t{i:03d}.tif\", cv2.IMREAD_UNCHANGED)\n",
+        "        if im.ndim == 3: im = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)\n",
+        "        if im.dtype != np.uint8:\n",
+        "            im = im.astype(np.float32); im = ((im - im.min()) / (im.max() - im.min() + 1e-9) * 255).astype(np.uint8)\n",
+        "        _cache[(seq, i)] = im\n",
+        "    return _cache[(seq, i)]\n",
+        "\n",
+        "def gt_count(seq, i):\n",
+        "    lab = cv2.imread(f\"{DATA_ROOT}/{seq}_GT/TRA/man_track{i:03d}.tif\", cv2.IMREAD_UNCHANGED)\n",
+        "    return int((np.unique(lab) > 0).sum())"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "**YORUM**\n",
+        "Sonuç beklentiyle uyumlu: iki dizide de 92 karenin hem görüntüsü hem TRA anotasyonu var, yani eksik dosya yok. Toplam 184 kare ediyor.\n",
+        "\n",
+        "Bu sayı bölme kararını etkiliyor.\n",
+        "\n",
+        "• Diziye göre bölme (en temizi): Pipeline geliştirme ve seçim için 01, nihai test için 02. Dizi bağımsızlığı sayesinde test hatası gerçekçi çıkar.\n",
+        "• Dizi içi ardışık bloklar: Örneğin her dizide 0-45 geliştirme, 46-91 test. Kareler arası sızıntı az olur, ama aynı hücre popülasyonu hâlâ iki tarafta bulunur.\n",
+        "\n",
+        "Rastgele kare bölmesinden kaçınılır. 92 kare aynı hücrelerin zaman içindeki halleri olduğu için komşu kareler neredeyse aynıdır ve validation/test hatası olduğundan iyi görünür.\n",
+        "\n",
+        "Validation MAE değerlerinin (7.4, 16.0, 27.2) bu kadar yüksek olması da ilgi çekici. GOWT1'de bir karede kabaca 5-20 hücre olduğundan 7.4 hata, sayımın hücre sayısı kadar şaştığı anlamına gelebilir."
+      ],
+      "metadata": {
+        "id": "62dWSG-OByof"
+      },
+      "id": "62dWSG-OByof"
+    },
+    {
+      "cell_type": "markdown",
+      "source": [],
+      "metadata": {
+        "id": "qchbgFPyByQa"
+      },
+      "id": "qchbgFPyByQa"
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "219d56b1",
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "219d56b1",
+        "outputId": "dbe26bce-95a2-472a-bdab-823e724da27c"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "          group seq  frame  block         file   seed\n",
+            "0   development  01      0    NaN  01/t000.tif  14046\n",
+            "1   development  01      6    NaN  01/t006.tif  14046\n",
+            "2   development  01     58    NaN  01/t058.tif  14046\n",
+            "3   development  01     62    NaN  01/t062.tif  14046\n",
+            "4   development  01     66    NaN  01/t066.tif  14046\n",
+            "5   development  01     77    NaN  01/t077.tif  14046\n",
+            "6   development  01     79    NaN  01/t079.tif  14046\n",
+            "7   development  01     84    NaN  01/t084.tif  14046\n",
+            "8   development  01     85    NaN  01/t085.tif  14046\n",
+            "9   development  01     87    NaN  01/t087.tif  14046\n",
+            "10   validation  01     15    NaN  01/t015.tif  14046\n",
+            "11   validation  01     25    NaN  01/t025.tif  14046\n",
+            "12   validation  01     33    NaN  01/t033.tif  14046\n",
+            "13   validation  01     43    NaN  01/t043.tif  14046\n",
+            "14   validation  01     52    NaN  01/t052.tif  14046\n",
+            "15         test  02      8    1.0  02/t008.tif  14046\n",
+            "16         test  02      9    1.0  02/t009.tif  14046\n",
+            "17         test  02     10    1.0  02/t010.tif  14046\n",
+            "18         test  02     11    1.0  02/t011.tif  14046\n",
+            "19         test  02     12    1.0  02/t012.tif  14046\n",
+            "20         test  02     65    2.0  02/t065.tif  14046\n",
+            "21         test  02     66    2.0  02/t066.tif  14046\n",
+            "22         test  02     67    2.0  02/t067.tif  14046\n",
+            "23         test  02     68    2.0  02/t068.tif  14046\n",
+            "24         test  02     69    2.0  02/t069.tif  14046\n",
+            "25         test  02     87    3.0  02/t087.tif  14046\n",
+            "26         test  02     88    3.0  02/t088.tif  14046\n",
+            "27         test  02     89    3.0  02/t089.tif  14046\n",
+            "28         test  02     90    3.0  02/t090.tif  14046\n",
+            "29         test  02     91    3.0  02/t091.tif  14046\n",
+            "Dev GT: [23, 23, 21, 21, 21, 21, 20, 20, 21, 21] \n",
+            "Val GT: [23, 24, 24, 24, 21]\n"
+          ]
+        }
+      ],
+      "source": [
+        "\n",
+        "def select_frames(seed):\n",
+        "    rng = np.random.default_rng(seed)\n",
+        "    a1, a2 = AV[\"01\"], AV[\"02\"]\n",
+        "    for _ in range(10000):\n",
+        "        val = sorted(int(x) for x in rng.choice(a1, 5, replace=False))\n",
+        "        cand = [i for i in a1 if min(abs(i - v) for v in val) >= 6]   # >=5 kare boşluk\n",
+        "        if len(cand) >= 10:\n",
+        "            dev = sorted(int(x) for x in rng.choice(cand, 10, replace=False)); break\n",
+        "    else: raise RuntimeError(\"Dev/val seçilemedi\")\n",
+        "    s2 = set(a2); pool = [s for s in a2 if all(s + k in s2 for k in range(5))]\n",
+        "    for _ in range(10000):\n",
+        "        st = sorted(int(x) for x in rng.choice(pool, 3, replace=False))\n",
+        "        if all(b - a >= 10 for a, b in zip(st, st[1:])): break      # bloklar arası >=5 kare boşluk\n",
+        "    else: raise RuntimeError(\"Test blokları seçilemedi\")\n",
+        "    return dev, val, st\n",
+        "\n",
+        "dev_f, val_f, starts = select_frames(SEED)\n",
+        "rows  = [dict(group=\"development\", seq=\"01\", frame=i, block=None) for i in dev_f]\n",
+        "rows += [dict(group=\"validation\",  seq=\"01\", frame=i, block=None) for i in val_f]\n",
+        "rows += [dict(group=\"test\", seq=\"02\", frame=s + k, block=b + 1) for b, s in enumerate(starts) for k in range(5)]\n",
+        "sel = pd.DataFrame(rows); sel[\"file\"] = [f\"{s}/t{i:03d}.tif\" for s, i in zip(sel.seq, sel.frame)]\n",
+        "sel[\"seed\"] = SEED; sel.to_csv(\"selected_frames.csv\", index=False); display(sel) if \"display\" in globals() else print(sel)\n",
+        "\n",
+        "DEV  = [(\"01\", i) for i in dev_f]; VAL = [(\"01\", i) for i in val_f]\n",
+        "TEST = [(r.seq, r.frame) for r in sel[sel.group == \"test\"].itertuples()]\n",
+        "# Referans sayıları: SADECE geliştirme ve doğrulama için okunur.\n",
+        "GT = {k: gt_count(*k) for k in DEV + VAL}\n",
+        "print(\"Dev GT:\", [GT[k] for k in DEV], \"\\nVal GT:\", [GT[k] for k in VAL])"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "Hücre sayısı karelerde 20-24 arasında sabit kaldığı için sayım hatası, sabit sayı tahmininin (dev MAE ≈ 0.7) referans alınarak yorumlanmıştır. Dev ortalaması 21.2, validation ortalaması 23.2.Göreli hata büyük. A'nın val MAE'si 7.4, gerçek sayının yaklaşık %32'si. C'nin 27.2'si ise sayının %117'si, yani watershed sayıyı yaklaşık iki katına çıkarıyor.Sabit tahmin yakın bir referans. Her kareye 21 diyen bir \"model\", dev'de yaklaşık 0.7, validation'da yaklaşık 2.1 MAE verir. En iyi deneyler (E02/E04, dev MAE 2.4) bu referansa göre fark yaratmıyor.• Sabit tahmin yakın bir referans. Raporda bunu dürüstçe belirtmek iyi olur: sayı neredeyse sabit olduğunda MAE tek başına yeterli bir ölçüt değil.\n",
+        "• Validation, dev'den biraz farklı. Validation ortalaması daha yüksek (23.2'ye karşı 21.2), çünkü kareler 15-52 arasında hücre sayısının daha yüksek olduğu bölgede. Bu da dev'de seçilen min_area ve eşiklerin validation'da biraz farklı davranabileceği anlamına gelir.\n",
+        "• Test için beklenti. Dizi 02'nin kareleri 8-12, 65-69 ve 87-91 aralıklarında. Sayıların orada da 20 civarında olması muhtemel, ama gerçek değerler test aşamasından sonra netleşir."
+      ],
+      "metadata": {
+        "id": "lab6RiBSGbEr"
+      },
+      "id": "lab6RiBSGbEr"
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "e1312747",
+      "metadata": {
+        "id": "e1312747"
+      },
+      "outputs": [],
+      "source": [
+        "# ---- Pipeline bileşenleri\n",
+        "SHARP = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], np.float32)\n",
+        "MORPH = {\"open\": cv2.MORPH_OPEN, \"close\": cv2.MORPH_CLOSE, \"erode\": cv2.MORPH_ERODE, \"dilate\": cv2.MORPH_DILATE}\n",
+        "\n",
+        "def apply_intensity(g, m):\n",
+        "    if m == \"none\": return g\n",
+        "    if m == \"stretch\":\n",
+        "        lo, hi = np.percentile(g, (1, 99)); return np.clip((g - lo) / (hi - lo + 1e-9) * 255, 0, 255).astype(np.uint8)\n",
+        "    if m == \"hist_eq\": return cv2.equalizeHist(g)\n",
+        "    if m == \"clahe\": return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(g)\n",
+        "    raise ValueError(m)\n",
+        "\n",
+        "def apply_filter(g, m):\n",
+        "    for f in ([] if m == \"none\" else m.split(\"+\")):\n",
+        "        if f == \"gauss3\": g = cv2.GaussianBlur(g, (3, 3), 0)\n",
+        "        elif f == \"gauss5\": g = cv2.GaussianBlur(g, (5, 5), 0)\n",
+        "        elif f == \"median5\": g = cv2.medianBlur(g, 5)\n",
+        "        elif f == \"sharpen\": g = cv2.filter2D(g, -1, SHARP)\n",
+        "        else: raise ValueError(f)\n",
+        "    return g\n",
+        "\n",
+        "def segment(g, cfg):\n",
+        "    m = cfg[\"seg\"]\n",
+        "    if m == \"fixed\":    return cv2.threshold(g, cfg[\"fixed_t\"], 255, cv2.THRESH_BINARY)[1]\n",
+        "    if m == \"otsu\":     return cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]\n",
+        "    if m == \"adaptive\": return cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 101, -3)\n",
+        "    raise ValueError(m)\n",
+        "\n",
+        "def apply_morph(b, ops):\n",
+        "    for op, k in ops:\n",
+        "        b = cv2.morphologyEx(b, MORPH[op], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))\n",
+        "    return b\n",
+        "\n",
+        "def split_and_count(b, cfg):\n",
+        "    if cfg.get(\"split\") == \"watershed\":\n",
+        "        dist = cv2.distanceTransform((b > 0).astype(np.uint8), cv2.DIST_L2, 5)\n",
+        "        pk = peak_local_max(dist, min_distance=cfg.get(\"ws_min_dist\", 10), labels=label(b > 0), exclude_border=False)\n",
+        "        mk = np.zeros(b.shape, np.int32); mk[tuple(pk.T)] = np.arange(1, len(pk) + 1)\n",
+        "        lab = watershed(-dist, mk, mask=b > 0)\n",
+        "    else:\n",
+        "        lab = label(b > 0)\n",
+        "    area = np.bincount(lab.ravel()); keep = np.where(area >= cfg[\"min_area\"])[0]; keep = keep[keep > 0]\n",
+        "    lab = np.where(np.isin(lab, keep), lab, 0)\n",
+        "    return len(keep), lab\n",
+        "\n",
+        "def pipeline(g, cfg, return_all=False):\n",
+        "    g1 = apply_intensity(g, cfg[\"intensity\"]); g2 = apply_filter(g1, cfg[\"filter\"])\n",
+        "    b = segment(g2, cfg); b2 = apply_morph(b, cfg[\"morph\"]); n, lab = split_and_count(b2, cfg)\n",
+        "    return (n, lab, dict(g1=g1, g2=g2, b=b, b2=b2)) if return_all else (n, lab)\n",
+        "\n",
+        "def run(cfg, frames):\n",
+        "    preds, times = [], []\n",
+        "    for seq, i in frames:\n",
+        "        g = read_gray(seq, i); t = time.perf_counter(); n, _ = pipeline(g, cfg)\n",
+        "        times.append(time.perf_counter() - t); preds.append(n)\n",
+        "    return np.array(preds), np.array(times)\n",
+        "\n",
+        "def metrics(pred, gt):\n",
+        "    e = np.array(pred) - np.array(gt)\n",
+        "    return dict(MAE=np.abs(e).mean(), RMSE=np.sqrt((e ** 2).mean()), Bias=e.mean(), Exact=(e == 0).mean())"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "**yorum**\n",
+        "\n",
+        "Bu satır doğru, fonksiyonun geri kalanıyla tutarlı:\n",
+        "\n",
+        "• MAE ortalama mutlak sayım hatasını verir.\n",
+        "• RMSE büyük hataları daha çok cezalandırır. Her zaman MAE'ye eşit ya da ondan büyüktür. İkisi birbirine yakınsa hatalar homojendir, aralarındaki fark büyüdükçe birkaç kötü kare var demektir.\n",
+        "• Bias işaretli ortalama hatadır (pred − gt). Negatif değer eksik sayımı, pozitif değer fazla sayımı gösterir. E16'daki −4.1 birleşik hücrelerin tek sayıldığını, watershed'deki +27 ise aşırı bölmeyi gösteriyor.\n",
+        "• Exact tam doğru sayılan karelerin oranıdır. Sayımlar tam sayı olduğu için e == 0 karşılaştırması güvenlidir.\n",
+        "\n",
+        "\n"
+      ],
+      "metadata": {
+        "id": "YPT88QY8IhuN"
+      },
+      "id": "YPT88QY8IhuN"
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "3dac5579",
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "3dac5579",
+        "outputId": "072c1140-1971-4c21-ceee-fe1cf740353d"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Baseline min_area dev MAE: {0: np.float64(734.5), 25: np.float64(10.6), 50: np.float64(4.8), 100: np.float64(5.5), 200: np.float64(8.2), 400: np.float64(9.1)} → seçilen: 50\n",
+            "Sabit eşik (dev Otsu medyanı): 34.0\n",
+            "Deney ID Yoğunluk         Filtre       Segment.    Morfoloji                      Param.  Count MAE  Bias  Süre(s)\n",
+            "     E01     none           none           otsu            -                 min_area=50        4.8  -1.2   0.0164\n",
+            "     E02  stretch           none           otsu            -                 min_area=50        2.4  -1.6   0.0380\n",
+            "     E03  hist_eq           none           otsu            -                 min_area=50      527.9 527.9   0.0441\n",
+            "     E04    clahe           none           otsu            -                 min_area=50        2.4  -1.2   0.0243\n",
+            "     E05     none         gauss3           otsu            -                 min_area=50        4.4  -0.6   0.0171\n",
+            "     E06     none         gauss5           otsu            -                 min_area=50        4.1  -1.9   0.0172\n",
+            "     E07     none        median5           otsu            -                 min_area=50        4.1  -2.1   0.0181\n",
+            "     E08     none gauss5+sharpen           otsu            -                 min_area=50        5.5   0.7   0.0196\n",
+            "     E09     none         gauss5          fixed            -           min_area=50; T=34        5.0  -2.4   0.0164\n",
+            "     E10     none         gauss5       adaptive            -                 min_area=50        9.5   9.5   0.0453\n",
+            "     E11     none         gauss5           otsu       erode3                 min_area=50        4.8  -4.2   0.0183\n",
+            "     E12     none         gauss5           otsu      dilate3                 min_area=50        3.1  -0.7   0.0199\n",
+            "     E13     none         gauss5           otsu        open3                 min_area=50        4.4  -0.8   0.0187\n",
+            "     E14     none         gauss5           otsu        open7                 min_area=50        3.8  -2.4   0.0196\n",
+            "     E15     none         gauss5           otsu       close5                 min_area=50        5.0  -5.0   0.0190\n",
+            "     E16     none         gauss5           otsu open3→close5                 min_area=50        4.5  -4.1   0.0193\n",
+            "     E17     none         gauss5           otsu close5→open3                 min_area=50        4.8  -4.4   0.0206\n",
+            "     E18     none         gauss5 otsu+watershed        open3 min_area=50; ws_min_dist=10       27.4  27.4   0.0775\n",
+            "     E19    clahe         gauss5 otsu+watershed        open3 min_area=50; ws_min_dist=10       26.2  26.2   0.0840\n",
+            "     E20  stretch         gauss5 otsu+watershed        open3 min_area=50; ws_min_dist=12       16.5  16.5   0.0909\n"
+          ]
+        }
+      ],
+      "source": [
+        "# ---- 5. Baseline: gri → Otsu → bağlı bileşen → say. min_area geliştirme verisinde belirlenir\n",
+        "dev_gt = [GT[k] for k in DEV]\n",
+        "base_tab = {}\n",
+        "for ma in [0, 25, 50, 100, 200, 400]:\n",
+        "    c = dict(intensity=\"none\", filter=\"none\", seg=\"otsu\", morph=[], split=\"none\", min_area=ma)\n",
+        "    base_tab[ma] = metrics(run(c, DEV)[0], dev_gt)[\"MAE\"]\n",
+        "BASE_MIN_AREA = min(base_tab, key=base_tab.get)\n",
+        "print(\"Baseline min_area dev MAE:\", base_tab, \"→ seçilen:\", BASE_MIN_AREA)\n",
+        "\n",
+        "# Sabit eşik değeri de yalnızca geliştirme görüntülerinden türetilir (Otsu eşiklerinin medyanı)\n",
+        "FIXED_T = float(np.median([cv2.threshold(read_gray(*k), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[0] for k in DEV]))\n",
+        "print(\"Sabit eşik (dev Otsu medyanı):\", FIXED_T)\n",
+        "\n",
+        "def mk(intensity=\"none\", filt=\"none\", seg=\"otsu\", morph=(), split=\"none\", **kw):\n",
+        "    return dict(intensity=intensity, filter=filt, seg=seg, morph=[list(m) for m in morph], split=split,\n",
+        "                min_area=BASE_MIN_AREA, fixed_t=FIXED_T, **kw)\n",
+        "\n",
+        "BASELINE = mk()\n",
+        "EXPS = {\n",
+        " \"E01\": mk(),                                                          # baseline\n",
+        " \"E02\": mk(\"stretch\"), \"E03\": mk(\"hist_eq\"), \"E04\": mk(\"clahe\"),       # yoğunluk\n",
+        " \"E05\": mk(filt=\"gauss3\"), \"E06\": mk(filt=\"gauss5\"), \"E07\": mk(filt=\"median5\"), \"E08\": mk(filt=\"gauss5+sharpen\"),  # filtre\n",
+        " \"E09\": mk(filt=\"gauss5\", seg=\"fixed\"), \"E10\": mk(filt=\"gauss5\", seg=\"adaptive\"),                                  # segmentasyon\n",
+        " \"E11\": mk(filt=\"gauss5\", morph=[(\"erode\", 3)]), \"E12\": mk(filt=\"gauss5\", morph=[(\"dilate\", 3)]),\n",
+        " \"E13\": mk(filt=\"gauss5\", morph=[(\"open\", 3)]),  \"E14\": mk(filt=\"gauss5\", morph=[(\"open\", 7)]),\n",
+        " \"E15\": mk(filt=\"gauss5\", morph=[(\"close\", 5)]),\n",
+        " \"E16\": mk(filt=\"gauss5\", morph=[(\"open\", 3), (\"close\", 5)]), \"E17\": mk(filt=\"gauss5\", morph=[(\"close\", 5), (\"open\", 3)]),  # sıra\n",
+        " \"E18\": mk(filt=\"gauss5\", morph=[(\"open\", 3)], split=\"watershed\", ws_min_dist=10),\n",
+        " \"E19\": mk(\"clahe\", \"gauss5\", morph=[(\"open\", 3)], split=\"watershed\", ws_min_dist=10),\n",
+        " \"E20\": mk(\"stretch\", \"gauss5\", morph=[(\"open\", 3)], split=\"watershed\", ws_min_dist=12),\n",
+        "}\n",
+        "def desc(c):\n",
+        "    p = f\"min_area={c['min_area']}\" + (f\"; T={c['fixed_t']:.0f}\" if c[\"seg\"] == \"fixed\" else \"\") + \\\n",
+        "        (f\"; ws_min_dist={c['ws_min_dist']}\" if c[\"split\"] == \"watershed\" else \"\")\n",
+        "    mo = \"→\".join(f\"{o}{k}\" for o, k in c[\"morph\"]) or \"-\"\n",
+        "    return c[\"intensity\"], c[\"filter\"], c[\"seg\"] + (\"+watershed\" if c[\"split\"] == \"watershed\" else \"\"), mo, p\n",
+        "\n",
+        "recs = []\n",
+        "for eid, c in EXPS.items():\n",
+        "    p, t = run(c, DEV); m = metrics(p, dev_gt); d = desc(c)\n",
+        "    recs.append({\"Deney ID\": eid, \"Yoğunluk\": d[0], \"Filtre\": d[1], \"Segment.\": d[2], \"Morfoloji\": d[3], \"Param.\": d[4],\n",
+        "                 \"Count MAE\": round(m[\"MAE\"], 3), \"Bias\": round(m[\"Bias\"], 3), \"Süre(s)\": round(t.mean(), 4)})\n",
+        "exp_df = pd.DataFrame(recs); exp_df.to_csv(\"experiments.csv\", index=False); print(exp_df.to_string(index=False))"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "**yorum**\n",
+        "\n",
+        "En Sabit \"21 hücre\" tahmininin MAE'si dev'de 0.6, validation'da 2.2 en iyi deneyler (MAE 2.4) bu sabit referansı geçemiyor.• min_area en etkili parametre. MAE 0'da 734'ten 50'de 4.8'e düşüyor. Sebep, küçük gürültü parçalarının hücre sayılması.\n",
+        "• Yoğunluk düzeltmesi en iyi sonucu veriyor. stretch ve clahe baseline'ı yarıya indiriyor (4.8 → 2.4). Küçük filtreler (gauss, median) ise sınırlı kazanç sağlıyor (4.1-4.4).\n",
+        "• hist_eq çöküyor. Bias, MAE'ye eşit: her kareye yüzlerce sahte nesne ekliyor. Arka plan gürültüsü kabarıyor.\n",
+        "• Eksik sayım birleşen hücrelerden. erode3 (−4.2) ve close5 (−5.0) hücreleri birleştirip ya da silip sayıyı düşürüyor. dilate3 ise Bias −0.7 ile en dengeli, bunun nedeni muhtemelen parçalanmış hücreleri birleştirip eksik ve fazla sayımı dengelemesi.\n",
+        "• Bias küçükken MAE büyükse hatalar iki yöne gidiyor. E05'te Bias −0.6 ama MAE 4.4: bazı karelerde fazla, bazılarında eksik sayıyor.\n",
+        "• Tüm watershed deneylerinde Bias = MAE. Hepsi aşırı sayıyor. E20 (stretch) E18 ve E19'dan belirgin iyi (16.5'e karşı 27.4 ve 26.2), çünkü temiz  daha az sahte tepe noktası üretiyor.\n",
+        "• Adaptive eşik (E10) de aşırı sayıyor (+9.5) ve en yavaşlardan biri.\n",
+        "\n",
+        "Seçim ve kısıtlar\n",
+        "\n",
+        "• Otomatik üçlü seçim E04, E02 ve E12'yi verir. E02 ile E04 eşit, E04 daha hızlı.\n",
+        "• Dev'de yalnızca 10 kare var. 2.4, 3.1 ve 4.1 arasındaki farkların bir kısmı şans olabilir. Bunu raporda belirtin.\n",
+        "• Deneyler tek faktörlü. stretch + gauss5 + dilate3 gibi bir kombinasyon denenmedi."
+      ],
+      "metadata": {
+        "id": "CUQf8qBQJ8a5"
+      },
+      "id": "CUQf8qBQJ8a5"
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "ddea9edf",
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "ddea9edf",
+        "outputId": "f772b13f-9e06-469b-d4f6-2c374be09407"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "{'Pipeline A': 'E04', 'Pipeline B': 'E02', 'Pipeline C': 'E12'}\n",
+            "  Pipeline Deney  Validation MAE  Validation RMSE  Ortalama süre   Seçim\n",
+            "Pipeline C   E12             3.4           4.2661         0.0241 SEÇİLDİ\n",
+            "Pipeline A   E04             5.0           5.4589         0.0235        \n",
+            "Pipeline B   E02             5.0           5.5678         0.0374        \n"
+          ]
+        }
+      ],
+      "source": [
+        "\n",
+        "top3 = exp_df.sort_values([\"Count MAE\", \"Süre(s)\"]).head(3)[\"Deney ID\"].tolist()\n",
+        "CANDIDATES = {f\"Pipeline {c}\": e for c, e in zip(\"ABC\", top3)}\n",
+        "print(CANDIDATES)\n",
+        "val_gt = [GT[k] for k in VAL]; vr = []\n",
+        "for name, eid in CANDIDATES.items():\n",
+        "    p, t = run(EXPS[eid], VAL); m = metrics(p, val_gt)\n",
+        "    vr.append({\"Pipeline\": name, \"Deney\": eid, \"Validation MAE\": m[\"MAE\"], \"Validation RMSE\": m[\"RMSE\"], \"Ortalama süre\": t.mean()})\n",
+        "val_df = pd.DataFrame(vr).sort_values([\"Validation MAE\", \"Validation RMSE\", \"Ortalama süre\"]).reset_index(drop=True)\n",
+        "val_df[\"Seçim\"] = [\"SEÇİLDİ\"] + [\"\"] * (len(val_df) - 1)\n",
+        "val_df.to_csv(\"validation_results.csv\", index=False); print(val_df.round(4).to_string(index=False))\n",
+        "FINAL_ID = val_df.loc[0, \"Deney\"]; FINAL = EXPS[FINAL_ID]"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "• E12 en iyi: 3.4 MAE ve 4.27 RMSE. Toplam hata 5 karede 17 hücre, E04 ve E02'de ise 25 hücre. Fark 8 hücre.\n",
+        "• E04 ve E02 eşit: İkisi de 5.0 MAE. Sıralamayı RMSE belirlemiş (5.46'ya karşı 5.57). E04 daha hızlı (0.0235 sn, E02 0.0374), bu yüzden pratikte E04 daha iyi ikinci.\n",
+        "• Genelleme farkı en önemli bulgu: Dev'de 2.4 olan iki aday validation'da 5.0'a çıktı, E12 ise 3.1'den 3.4'e geçti.\n",
+        "• Hâlâ sabit \"21\" referansının (MAE ≈ 2.2) gerisinde"
+      ],
+      "metadata": {
+        "id": "S_PDXQR9-ZMV"
+      },
+      "id": "S_PDXQR9-ZMV"
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "# ---- 12. Nihai pipeline'ı kilitle + test tahminlerini REFERANS OKUMADAN kaydet ----\n",
+        "json.dump(dict(seed=SEED, final_experiment=FINAL_ID, final_pipeline=FINAL, baseline=BASELINE),\n",
+        "          open(\"final_pipeline.json\", \"w\"), indent=2, ensure_ascii=False)\n",
+        "pb, tb = run(BASELINE, TEST); pf, tf = run(FINAL, TEST)\n",
+        "lock = sel[sel.group == \"test\"][[\"seq\", \"frame\", \"block\", \"file\"]].copy()\n",
+        "lock[\"baseline_pred\"], lock[\"final_pred\"], lock[\"baseline_time\"], lock[\"final_time\"] = pb, pf, tb, tf\n",
+        "lock.to_csv(\"test_predictions_locked.csv\", index=False); print(lock)\n",
+        "print"
+      ],
+      "metadata": {
+        "id": "6MV3tPs80g5B"
+      },
+      "id": "6MV3tPs80g5B",
+      "execution_count": null,
+      "outputs": []
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "38dc4d2f",
+      "metadata": {
+        "id": "38dc4d2f"
+      },
+      "outputs": [],
+      "source": [
+        "# ---- 13. Test değerlendirmesi (referanslar ilk kez burada okunur) ----\n",
+        "assert os.path.exists(\"test_predictions_locked.csv\")\n",
+        "T = pd.read_csv(\"test_predictions_locked.csv\")                   # tahminler dosyadan okunur, yeniden hesaplanmaz\n",
+        "T[\"truth\"] = [gt_count(str(s).zfill(2), f) for s, f in zip(T.seq, T.frame)]\n",
+        "T[\"base_abs_err\"] = (T.baseline_pred - T.truth).abs(); T[\"final_abs_err\"] = (T.final_pred - T.truth).abs()\n",
+        "T.to_csv(\"test_results.csv\", index=False)\n",
+        "print(T[[\"block\", \"frame\", \"truth\", \"baseline_pred\", \"final_pred\", \"base_abs_err\", \"final_abs_err\"]].to_string(index=False))\n",
+        "summ = []\n",
+        "for nm, col, tc in [(\"Baseline\", \"baseline_pred\", \"baseline_time\"), (\"Nihai pipeline\", \"final_pred\", \"final_time\")]:\n",
+        "    m = metrics(T[col], T.truth); summ.append({\"Yöntem\": nm, \"MAE\": m[\"MAE\"], \"RMSE\": m[\"RMSE\"], \"Bias\": m[\"Bias\"],\n",
+        "                                            \"Exact-count Acc\": m[\"Exact\"], \"Ortalama süre\": T[tc].mean()})\n",
+        "summary = pd.DataFrame(summ); summary.to_csv(\"test_summary.csv\", index=False); print(summary.round(4).to_string(index=False))"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "id": "c9cf05b8",
+      "metadata": {
+        "id": "c9cf05b8"
+      },
+      "outputs": [],
+      "source": [
+        "# ---- Şekiller ----\n",
+        "def stretch_show(g): return apply_intensity(g, \"stretch\")\n",
+        "def overlay(g, lab):\n",
+        "    rgb = cv2.cvtColor(stretch_show(g), cv2.COLOR_GRAY2RGB); rgb[find_boundaries(lab)] = (255, 0, 0); return rgb\n",
+        "\n",
+        "# Şekil 1: akış diyagramı\n",
+        "c = FINAL; steps = [\"Gri görüntü\", f\"Yoğunluk: {c['intensity']}\", f\"Filtre: {c['filter']}\", f\"Segmentasyon: {c['seg']}\",\n",
+        "                    \"Morfoloji: \" + (\"→\".join(f\"{o}{k}\" for o, k in c[\"morph\"]) or \"-\"),\n",
+        "                    \"Watershed ayırma\" if c[\"split\"] == \"watershed\" else \"Bağlı bileşen analizi\", f\"Alan ≥ {c['min_area']} → say\"]\n",
+        "fig, ax = plt.subplots(figsize=(4, 8)); ax.axis(\"off\")\n",
+        "for j, s in enumerate(steps):\n",
+        "    y = len(steps) - j; ax.text(0.5, y, s, ha=\"center\", va=\"center\", bbox=dict(boxstyle=\"round\", fc=\"#e8f0fe\"))\n",
+        "    if j < len(steps) - 1: ax.annotate(\"\", (0.5, y - 0.65), (0.5, y - 0.35), arrowprops=dict(arrowstyle=\"->\"))\n",
+        "ax.set_ylim(0.3, len(steps) + 0.7); plt.savefig(\"figures/fig1_pipeline_flow.png\", dpi=150, bbox_inches=\"tight\"); plt.show()\n",
+        "\n",
+        "# Şekil 2: yoğunluk dönüşümleri + histogramlar (ilk dev görüntüsü)\n",
+        "g = read_gray(*DEV[0]); fig, ax = plt.subplots(2, 4, figsize=(14, 6))\n",
+        "for j, m in enumerate([\"none\", \"stretch\", \"hist_eq\", \"clahe\"]):\n",
+        "    x = apply_intensity(g, m); ax[0, j].imshow(x, cmap=\"gray\", vmin=0, vmax=255); ax[0, j].set_title(m); ax[0, j].axis(\"off\")\n",
+        "    ax[1, j].hist(x.ravel(), 256, range=(0, 255), log=True)\n",
+        "plt.tight_layout(); plt.savefig(\"figures/fig2_intensity.png\", dpi=150); plt.show()\n",
+        "\n",
+        "# Şekil 3: segmentasyon ve morfoloji karşılaştırması (aynı görüntü)\n",
+        "g = read_gray(*DEV[0]); items = [(\"Fixed\", \"E09\"), (\"Otsu\", \"E06\"), (\"Adaptive\", \"E10\"), (\"Erode3\", \"E11\"), (\"Dilate3\", \"E12\"),\n",
+        "                                  (\"Open3\", \"E13\"), (\"Close5\", \"E15\"), (\"Open3+Watershed\", \"E18\")]\n",
+        "fig, ax = plt.subplots(2, 4, figsize=(14, 7))\n",
+        "for a, (nm, eid) in zip(ax.ravel(), items):\n",
+        "    n, lab = pipeline(g, EXPS[eid]); a.imshow(overlay(g, lab)); a.set_title(f\"{nm} ({eid}) n={n}\"); a.axis(\"off\")\n",
+        "plt.tight_layout(); plt.savefig(\"figures/fig3_seg_morph.png\", dpi=150); plt.show()\n",
+        "\n",
+        "# Şekil 4: nihai pipeline aşamaları (ilk doğrulama görüntüsü)\n",
+        "g = read_gray(*VAL[0]); n, lab, st = pipeline(g, FINAL, True)\n",
+        "panels = [(\"Orijinal\", stretch_show(g)), (\"Yoğunluk\", st[\"g1\"]), (\"Filtre\", st[\"g2\"]), (\"Segment.\", st[\"b\"]), (\"Morfoloji\", st[\"b2\"]), (f\"Sonuç n={n}\", overlay(g, lab))]\n",
+        "fig, ax = plt.subplots(1, 6, figsize=(20, 4))\n",
+        "for a, (t, im) in zip(ax, panels): a.imshow(im, cmap=\"gray\"); a.set_title(t); a.axis(\"off\")\n",
+        "plt.tight_layout(); plt.savefig(\"figures/fig4_final_stages.png\", dpi=150); plt.show()\n",
+        "\n",
+        "# Şekil 5: zamansal analiz (3 test bloğu)\n",
+        "fig, ax = plt.subplots(1, 3, figsize=(15, 4))\n",
+        "for a, (b, d) in zip(ax, T.groupby(\"block\")):\n",
+        "    a.plot(d.frame, d.truth, \"k-o\", label=\"Gerçek\"); a.plot(d.frame, d.baseline_pred, \"r--s\", label=\"Baseline\"); a.plot(d.frame, d.final_pred, \"b-^\", label=\"Nihai\")\n",
+        "    a.set_title(f\"Blok {b}\"); a.set_xlabel(\"Kare\"); a.set_ylabel(\"Hücre sayısı\"); a.legend()\n",
+        "plt.tight_layout(); plt.savefig(\"figures/fig5_temporal.png\", dpi=150); plt.show()\n",
+        "\n",
+        "# Şekil 6: başarılı / orta / hatalı örnekler\n",
+        "o = T.sort_values(\"final_abs_err\").reset_index(drop=True); pick = [o.iloc[0], o.iloc[len(o) // 2], o.iloc[-1]]\n",
+        "fig, ax = plt.subplots(1, 3, figsize=(15, 5))\n",
+        "for a, r, nm in zip(ax, pick, [\"En iyi\", \"Orta\", \"En kötü\"]):\n",
+        "    n, lab = pipeline(read_gray(str(r.seq).zfill(2), int(r.frame)), FINAL); a.imshow(overlay(read_gray(str(r.seq).zfill(2), int(r.frame)), lab))\n",
+        "    a.set_title(f\"{nm}: kare {int(r.frame)}  gerçek={int(r.truth)} tahmin={int(r.final_pred)}\"); a.axis(\"off\")\n",
+        "plt.tight_layout(); plt.savefig(\"figures/fig6_examples.png\", dpi=150); plt.show()"
+      ]
+    }
+  ],
+  "metadata": {
+    "kernelspec": {
+      "display_name": "Python 3",
+      "language": "python",
+      "name": "python3"
+    },
+    "colab": {
+      "provenance": []
+    }
+  },
+  "nbformat": 4,
+  "nbformat_minor": 5
+}
